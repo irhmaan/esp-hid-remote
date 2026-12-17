@@ -15,10 +15,9 @@
 #include "esp_hid_gap.h"
 #include "driver/gpio.h"
 #include "esp_timer.h"
-// deep sleep libraries 
+// deep sleep libraries
 #include "esp_sleep.h"
 #include "driver/rtc_io.h"
-
 
 #if CONFIG_BT_NIMBLE_ENABLED
 #include "host/ble_hs.h"
@@ -27,10 +26,10 @@
 #endif
 
 // deep sleep timer, activity and btn mask to identify which btn caused wakeup
-#define IDLE_SLEEP_MS 60000          // sleep after 60 s with no button activity
+#define IDLE_SLEEP_MS 60000 // sleep after 60 s with no button activity
 
-static volatile int64_t s_last_activity = 0;   // ms, updated on any button edge
-static uint64_t s_wake_mask = 0;               // which button woke us (0 = normal boot)
+static volatile int64_t s_last_activity = 0; // ms, updated on any button edge
+static uint64_t s_wake_mask = 0;             // which button woke us (0 = normal boot)
 
 static const char *TAG = "ESP32-Remote";
 #define HID_BATTERY_LEVEL 50
@@ -38,7 +37,7 @@ static const char *TAG = "ESP32-Remote";
 #define BTN_GPIO 0
 
 #define DEBOUNCE_MS 30
-#define LONG_MS 500   // hold time for a long press
+#define LONG_MS 500 // hold time for a long press
 
 #define VOL_UP_BIT 0x40   // byte 0, bit 6
 #define VOL_DOWN_BIT 0x80 // byte 0, bit 7
@@ -48,24 +47,32 @@ static const char *TAG = "ESP32-Remote";
 #define KEY_ASSISTANT 6
 #define KEY_NEXT 10
 #define KEY_PREV 11
-#define KEY_MUTE   1
-#define KEY_FF     8
+#define KEY_MUTE 1
+#define KEY_FF 8
 #define KEY_REWIND 9
-#define KEY_STOP   12
+#define KEY_STOP 12
 
 // actions
-#define ACT_NONE        {0, 0}
-#define ACT_PLAY_PAUSE  {0, KEY_PLAY_PAUSE}
-#define ACT_ASSISTANT   {0, KEY_ASSISTANT}
-#define ACT_NEXT        {0, KEY_NEXT}
-#define ACT_PREV        {0, KEY_PREV}
-#define ACT_VOL_UP      {VOL_UP_BIT, 0}
-#define ACT_VOL_DOWN    {VOL_DOWN_BIT, 0}
-#define ACT_MUTE        {0, KEY_MUTE}
+#define ACT_NONE {0, 0}
+#define ACT_PLAY_PAUSE {0, KEY_PLAY_PAUSE}
+#define ACT_ASSISTANT {0, KEY_ASSISTANT}
+#define ACT_NEXT {0, KEY_NEXT}
+#define ACT_PREV {0, KEY_PREV}
+#define ACT_VOL_UP {VOL_UP_BIT, 0}
+#define ACT_VOL_DOWN {VOL_DOWN_BIT, 0}
+#define ACT_MUTE {0, KEY_MUTE}
 
-typedef struct { uint8_t b0, key; } hid_action_t;
+typedef struct
+{
+    uint8_t b0, key;
+} hid_action_t;
 
-typedef enum { G_SHORT, G_LONG, G_COUNT } gesture_t;
+typedef enum
+{
+    G_SHORT,
+    G_LONG,
+    G_COUNT
+} gesture_t;
 
 typedef struct
 {
@@ -73,21 +80,22 @@ typedef struct
     esp_hidd_dev_t *hid_dev;
 } local_param_t;
 
-typedef struct {
-    gpio_num_t   gpio;
+typedef struct
+{
+    gpio_num_t gpio;
     hid_action_t act[G_COUNT];
-    uint16_t     long_ms;      // 0 = use LONG_MS
-    uint16_t     repeat_ms;    // 0 = no repeat while held
+    uint16_t long_ms;   // 0 = use LONG_MS
+    uint16_t repeat_ms; // 0 = no repeat while held
     /* runtime state */
-    int     raw, stable;
+    int raw, stable;
     int64_t raw_since, pressed_at, last_repeat;
-    bool    long_fired;
+    bool long_fired;
 } btn_t;
 
 static btn_t s_btns[] = {
-    { .gpio = 5, .act = { [G_SHORT] = ACT_PLAY_PAUSE, [G_LONG] = ACT_ASSISTANT } },
-    { .gpio = 4, .act = { [G_SHORT] = ACT_NEXT,     [G_LONG] = ACT_VOL_UP }, .repeat_ms = 350 },
-    { .gpio = 6, .act = { [G_SHORT] = ACT_PREV,   [G_LONG] = ACT_VOL_DOWN }, .repeat_ms = 350 },
+    {.gpio = 4, .act = {[G_SHORT] = ACT_PLAY_PAUSE, [G_LONG] = ACT_ASSISTANT}},
+    {.gpio = 5, .act = {[G_SHORT] = ACT_NEXT, [G_LONG] = ACT_VOL_UP}, .repeat_ms = 350},
+    {.gpio = 3, .act = {[G_SHORT] = ACT_PREV, [G_LONG] = ACT_VOL_DOWN}, .repeat_ms = 350},
 };
 
 #define NUM_BTNS (sizeof(s_btns) / sizeof(s_btns[0]))
@@ -278,7 +286,16 @@ static esp_err_t button_init(void)
         ESP_LOGE(TAG, "GPIO configuration failed: %s", esp_err_to_name(err));
         return err;
     }
-    ESP_LOGI(TAG, "GPIO configuration done");
+
+    int64_t now = esp_timer_get_time() / 1000;
+    for (size_t i = 0; i < NUM_BTNS; i++)
+    {
+        int level = gpio_get_level(s_btns[i].gpio);
+        s_btns[i].raw = s_btns[i].stable = level;
+        s_btns[i].raw_since = now;
+        s_btns[i].pressed_at = now;
+        ESP_LOGI(TAG, "GPIO%d configured; initial level=%d", s_btns[i].gpio, level);
+    }
     return ESP_OK;
 }
 
@@ -301,64 +318,92 @@ static void send_hid(uint8_t b0, uint8_t key)
 
 // helper functions
 static bool has_action(const hid_action_t *a) { return a->b0 || a->key; }
-static void fire(const hid_action_t *a)       { if (has_action(a)) send_hid(a->b0, a->key); }
-
+static void fire(const hid_action_t *a)
+{
+    if (has_action(a))
+        send_hid(a->b0, a->key);
+}
 
 static void button_poll(btn_t *b, int64_t now)
 {
     int raw = gpio_get_level(b->gpio);
-    if (raw != b->raw) { b->raw = raw; b->raw_since = now; }
+    if (raw != b->raw)
+    {
+        ESP_LOGI(TAG, "GPIO%d raw level changed to %d", b->gpio, raw);
+        b->raw = raw;
+        b->raw_since = now;
+    }
 
-    if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS) {
+    if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS)
+    {
         b->stable = raw;
         s_last_activity = now;
-        if (raw == 0) {                       // pressed
+        if (raw == 0)
+        { // pressed
             b->pressed_at = now;
             b->long_fired = false;
-        } else if (!b->long_fired) {          // released before a long press fired
+        }
+        else if (!b->long_fired)
+        { // released before a long press fired
             ESP_LOGI(TAG, "gpio %d short", b->gpio);
             fire(&b->act[G_SHORT]);
         }
     }
 
-    if (b->stable == 0) {                     // being held
+    if (b->stable == 0)
+    { // being held
         s_last_activity = now;
         uint16_t lms = b->long_ms ? b->long_ms : LONG_MS;
-        if (!b->long_fired && has_action(&b->act[G_LONG]) && now - b->pressed_at >= lms) {
+        if (!b->long_fired && has_action(&b->act[G_LONG]) && now - b->pressed_at >= lms)
+        {
             b->long_fired = true;
             b->last_repeat = now;
             ESP_LOGI(TAG, "gpio %d long", b->gpio);
             fire(&b->act[G_LONG]);
-        } else if (b->long_fired && b->repeat_ms && now - b->last_repeat >= b->repeat_ms) {
+        }
+        else if (b->long_fired && b->repeat_ms && now - b->last_repeat >= b->repeat_ms)
+        {
             b->last_repeat = now;
             fire(&b->act[G_LONG]);
         }
     }
 }
-// sleep function 
+// sleep function
 static void enter_deep_sleep(void)
 {
     uint64_t mask = 0;
-    for (size_t i = 0; i < NUM_BTNS; i++) mask |= 1ULL << s_btns[i].gpio;
+    for (size_t i = 0; i < NUM_BTNS; i++)
+        mask |= 1ULL << s_btns[i].gpio;
 
     // If a button is held low, ANY_LOW would wake us instantly. Wait for release.
     bool held;
-    do {
+    do
+    {
         held = false;
         for (size_t i = 0; i < NUM_BTNS; i++)
-            if (gpio_get_level(s_btns[i].gpio) == 0) held = true;
-        if (held) vTaskDelay(pdMS_TO_TICKS(20));
+            if (gpio_get_level(s_btns[i].gpio) == 0)
+                held = true;
+        if (held)
+            vTaskDelay(pdMS_TO_TICKS(20));
     } while (held);
 
     ESP_LOGI(TAG, "entering deep sleep");
-    ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(mask, ESP_EXT1_WAKEUP_ANY_LOW));
+    // ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(mask, ESP_EXT1_WAKEUP_ANY_LOW));
 
-    // Keep the pull-ups active so the idle level is high and a press pulls low.
-    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-    for (size_t i = 0; i < NUM_BTNS; i++) {
-        rtc_gpio_pullup_en(s_btns[i].gpio);
-        rtc_gpio_pulldown_dis(s_btns[i].gpio);
+    // // Keep the pull-ups active so the idle level is high and a press pulls low.
+    // esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    // for (size_t i = 0; i < NUM_BTNS; i++)
+    // {
+    //     rtc_gpio_pullup_en(s_btns[i].gpio);
+    //     rtc_gpio_pulldown_dis(s_btns[i].gpio);
+    // }
+    // esp_deep_sleep_start();
+    for (size_t i = 0; i < NUM_BTNS; i++)
+    {
+        gpio_pullup_en(s_btns[i].gpio);
+        gpio_pulldown_dis(s_btns[i].gpio);
     }
+    ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(mask, ESP_GPIO_WAKEUP_GPIO_LOW));
     esp_deep_sleep_start();
 }
 
@@ -366,7 +411,8 @@ static void enter_deep_sleep(void)
 static void idle_task(void *arg)
 {
     s_last_activity = esp_timer_get_time() / 1000;
-    while (1) {
+    while (1)
+    {
         vTaskDelay(pdMS_TO_TICKS(1000));
         if (esp_timer_get_time() / 1000 - s_last_activity > IDLE_SLEEP_MS)
             enter_deep_sleep();
@@ -380,8 +426,10 @@ void ble_hid_demo_task(void *pvParameters)
     s_last_activity = esp_timer_get_time() / 1000;
 
     // Replay the press that woke the chip from deep sleep (once, after connect).
-    if (s_wake_mask) {
-        for (size_t i = 0; i < NUM_BTNS; i++) {
+    if (s_wake_mask)
+    {
+        for (size_t i = 0; i < NUM_BTNS; i++)
+        {
             btn_t *b = &s_btns[i];
             // Already released: send its short action. If still held, normal
             // press handling below takes over, so a long press still works.
@@ -517,9 +565,9 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
     // catpure the wake btn asap
 
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) 
+    if (esp_sleep_get_wakeup_causes() & (1UL << ESP_SLEEP_WAKEUP_GPIO))
     {
-        s_wake_mask = esp_sleep_get_ext1_wakeup_status();
+        s_wake_mask = esp_sleep_get_gpio_wakeup_status();
     }
 
     if (button_init() != ESP_OK)
