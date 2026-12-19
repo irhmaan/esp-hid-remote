@@ -19,6 +19,11 @@
 #include "esp_sleep.h"
 #include "driver/rtc_io.h"
 
+// adc for battery measurement
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
+
 #if CONFIG_BT_NIMBLE_ENABLED
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
@@ -34,7 +39,13 @@ static uint64_t s_wake_mask = 0;             // which button woke us (0 = normal
 static const char *TAG = "ESP32-Remote";
 #define HID_BATTERY_LEVEL 50
 
-#define BTN_GPIO 0
+// #define BTN_GPIO 0
+
+#define VBAT_CH ADC_CHANNEL_0 // GPIOn = ADC_CHANNEL_n on the C3 (n = 0..4)
+#define DIV_RATIO 2.0f        // (R1+R2)/R2, calibrate this
+
+static adc_oneshot_unit_handle_t s_adc;
+static adc_cali_handle_t s_cali;
 
 #define DEBOUNCE_MS 30
 #define LONG_MS 500 // hold time for a long press
@@ -449,6 +460,73 @@ void ble_hid_demo_task(void *pvParameters)
 }
 #endif
 
+static void battery_init(void)
+{
+    adc_oneshot_unit_init_cfg_t u = {.unit_id = ADC_UNIT_1};
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&u, &s_adc));
+
+    adc_oneshot_chan_cfg_t c = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc, VBAT_CH, &c));
+
+    adc_cali_curve_fitting_config_t cc = {
+        .unit_id = ADC_UNIT_1,
+        .chan = VBAT_CH,
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_cali_create_scheme_curve_fitting(&cc, &s_cali));
+}
+
+static int battery_mv(void)
+{
+    int sum = 0, raw = 0, mv = 0;
+    adc_oneshot_read(s_adc, VBAT_CH, &raw); // dummy read, discarded
+    for (int i = 0; i < 32; i++)
+    {
+        adc_oneshot_read(s_adc, VBAT_CH, &raw);
+        sum += raw;
+    }
+    adc_cali_raw_to_voltage(s_cali, sum / 32, &mv);
+    return (int)(mv * DIV_RATIO);
+}
+
+// approximate resting LiPo curve; end at 3.5 V because of the diode drop
+static const struct
+{
+    int mv, pct;
+} curve[] = {
+    {4200, 100}, {4100, 88}, {4000, 76}, {3900, 60}, {3800, 40}, {3700, 20}, {3600, 6}, {3500, 0}};
+
+static int battery_pct(int mv)
+{
+    if (mv >= curve[0].mv)
+        return 100;
+    for (int i = 1; i < 8; i++)
+    {
+        if (mv >= curve[i].mv)
+        {
+            return curve[i].pct + (curve[i - 1].pct - curve[i].pct) * (mv - curve[i].mv) / (curve[i - 1].mv - curve[i].mv);
+        }
+    }
+    return 0;
+}
+
+static void battery_task(void *arg)
+{
+    while (1)
+    {
+        ESP_LOGI(TAG, "battery task started!");
+        int mv = battery_mv();
+        int pct = battery_pct(mv);
+        ESP_LOGI("BAT", "%d mV -> %d %%", mv, pct);
+        esp_hidd_dev_battery_set(s_ble_hid_param.hid_dev, pct);
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
 void ble_hid_task_start_up(void)
 {
     if (s_ble_hid_param.task_hdl)
@@ -589,7 +667,9 @@ void app_main(void)
     ESP_LOGI(TAG, "setting ble device");
     ESP_ERROR_CHECK(
         esp_hidd_dev_init(&ble_hid_config, ESP_HID_TRANSPORT_BLE, ble_hidd_event_callback, &s_ble_hid_param.hid_dev));
-    ESP_ERROR_CHECK(esp_hidd_dev_battery_set(s_ble_hid_param.hid_dev, HID_BATTERY_LEVEL));
+    // ESP_ERROR_CHECK(esp_hidd_dev_battery_set(s_ble_hid_param.hid_dev, HID_BATTERY_LEVEL));
+    battery_init();
+    xTaskCreate(battery_task, "battery", 3072, NULL, 3, NULL);
 #endif
 
 #if CONFIG_BT_NIMBLE_ENABLED
